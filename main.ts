@@ -1,6 +1,13 @@
-// Nonogram solver v2: exact line propagation (dynamic programming over each
+// Nonogram solver v3: exact line propagation (dynamic programming over each
 // line's clue placements) + belief propagation over the row/column factor
-// graph + decimation, with an exact depth-first search finishing each stage.
+// graph + decimation, with an exact depth-first search finishing each stage,
+// and — new in v3 — a basin hunt for the big puzzles the flat BP run cannot
+// finish: BP restarted from seeded jittered or field-biased message inits
+// can land in a different solution cluster, and per basin a fresh decimation
+// + guided search sometimes closes a puzzle the flat basin's guidance
+// cannot (measured on the drawn stress sets: 5 of the 12 big puzzles that
+// resist every v2 stage fall to some basin's guided search, usually within
+// a few thousand search nodes).
 //
 // Why: the drawn puzzles are random grids at density ~0.5, so exact line
 // propagation alone fixes almost no cells and probing rarely contradicts.
@@ -13,9 +20,9 @@
 // attempt repeats; the last resort is the plain propagation+search solver.
 //
 // All budgeting is by deterministic work counts (line solves, search nodes,
-// BP line updates), never by the clock, and BP runs a fixed iteration
-// schedule driven only by the beliefs themselves, so two executions write
-// identical bytes.
+// BP line updates), never by the clock. BP runs fixed iteration schedules,
+// the basin sequence is a fixed list of seeded parameter combos, and the
+// PRNG is a seeded mulberry32, so two executions write identical bytes.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -620,6 +627,108 @@ function bpBeliefs(w, h, rowClues, colClues, fixedGrid, baseIters, maxIters) {
 }
 
 // ---------------------------------------------------------------------------
+// Basin hunt support (v3). BP's fixed point depends on where its messages
+// start: on the hard big puzzles the flat start lands in a basin whose
+// marginals average over several solution clusters, while a jittered or
+// field-biased start can settle into a single cluster whose decimation the
+// guided search closes quickly. bpBasinBeliefs runs BP with a fixed
+// iteration count from a seeded init; the caller charges it
+// maxIters * (w + h) * BP_WEIGHT work units (BP_WEIGHT is defined with the
+// pipeline below; this function is only called from there).
+// ---------------------------------------------------------------------------
+
+// Seeded PRNG (mulberry32): deterministic across engines and runs.
+function rng32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// BP from a perturbed init. mode 'jitter': initial messages are seeded
+// uniform in [0.15, 0.85]. mode 'field': both messages of a cell start at
+// sigmoid(seeded field in [-1.5, 1.5]). Fixed cells pin their messages, as
+// in bpBeliefs. Runs exactly maxIters iterations (no early stop), so the
+// result is a pure function of (puzzle, fixed cells, combo).
+function bpBasinBeliefs(w, h, rowClues, colClues, fixedGrid, combo) {
+  const { damp, maxIters, mode, seed } = combo;
+  const rowA = rowClues.map(buildAutomaton);
+  const colA = colClues.map(buildAutomaton);
+  const fromRow = new Float64Array(w * h).fill(0.5);
+  const fromCol = new Float64Array(w * h).fill(0.5);
+  const rand = rng32(seed);
+  for (let i = 0; i < w * h; i++) {
+    if (fixedGrid[i] === FILLED) { fromRow[i] = 1; fromCol[i] = 1; }
+    else if (fixedGrid[i] === EMPTY) { fromRow[i] = 0; fromCol[i] = 0; }
+    else if (mode === 'jitter') {
+      fromRow[i] = 0.15 + 0.7 * rand();
+      fromCol[i] = 0.15 + 0.7 * rand();
+    } else { // field
+      const p = 1 / (1 + Math.exp(-((rand() - 0.5) * 3.0)));
+      fromRow[i] = p;
+      fromCol[i] = p;
+    }
+  }
+  const inW = new Float64Array(MAXN);
+  const outM = new Float64Array(MAXN);
+  for (let it = 0; it < maxIters; it++) {
+    for (let r = 0; r < h; r++) {
+      for (let c = 0; c < w; c++) inW[c] = fromCol[r * w + c];
+      lineMessagesBP(rowA[r], w, inW, outM);
+      for (let c = 0; c < w; c++) {
+        const i = r * w + c;
+        if (fixedGrid[i] === UNKNOWN) fromRow[i] = damp * fromRow[i] + (1 - damp) * outM[c];
+      }
+    }
+    for (let c = 0; c < w; c++) {
+      for (let r = 0; r < h; r++) inW[r] = fromRow[r * w + c];
+      lineMessagesBP(colA[c], h, inW, outM);
+      for (let r = 0; r < h; r++) {
+        const i = r * w + c;
+        if (fixedGrid[i] === UNKNOWN) fromCol[i] = damp * fromCol[i] + (1 - damp) * outM[r];
+      }
+    }
+  }
+  const belief = new Float64Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    if (fixedGrid[i] === FILLED) { belief[i] = 1; continue; }
+    if (fixedGrid[i] === EMPTY) { belief[i] = 0; continue; }
+    const bf = fromRow[i] * fromCol[i];
+    const be = (1 - fromRow[i]) * (1 - fromCol[i]);
+    belief[i] = bf + be > 0 ? bf / (bf + be) : 0.5;
+  }
+  return belief;
+}
+
+// The fixed basin sequence. The first entries are the parameter combos that
+// solved drawn tail puzzles in testing (jitter seed 69 at damping 0.7 /
+// 50 iterations; seeds 38 and 162 at damping 0.5 / 160 iterations); the rest
+// spread seeds, damping and iteration counts for diversity. Basins whose
+// beliefs land within 0.003 mean absolute difference of an earlier one are
+// skipped as duplicates.
+const BASIN_COMBOS = [
+  { mode: 'jitter', seed: 69, damp: 0.7, maxIters: 50 },
+  { mode: 'jitter', seed: 38, damp: 0.5, maxIters: 160 },
+  { mode: 'jitter', seed: 162, damp: 0.5, maxIters: 160 },
+  { mode: 'jitter', seed: 100, damp: 0.3, maxIters: 80 },
+  { mode: 'jitter', seed: 131, damp: 0.7, maxIters: 50 },
+  { mode: 'field', seed: 205, damp: 0.5, maxIters: 120 },
+  { mode: 'jitter', seed: 193, damp: 0.3, maxIters: 160 },
+  { mode: 'jitter', seed: 224, damp: 0.7, maxIters: 120 },
+  { mode: 'field', seed: 307, damp: 0.5, maxIters: 120 },
+  { mode: 'jitter', seed: 255, damp: 0.5, maxIters: 50 },
+  { mode: 'jitter', seed: 286, damp: 0.3, maxIters: 50 },
+  { mode: 'jitter', seed: 317, damp: 0.7, maxIters: 160 },
+  { mode: 'field', seed: 409, damp: 0.7, maxIters: 80 },
+  { mode: 'jitter', seed: 348, damp: 0.5, maxIters: 120 },
+  { mode: 'jitter', seed: 379, damp: 0.3, maxIters: 120 },
+  { mode: 'jitter', seed: 410, damp: 0.7, maxIters: 80 },
+];
+
+// ---------------------------------------------------------------------------
 // Per-puzzle pipeline. `grant` is the work-unit allowance for this puzzle;
 // returns { grid, solved, used } where grid is an Int8Array of FILLED/EMPTY
 // (unknowns left by a failed solve stay UNKNOWN and are printed as '.').
@@ -675,8 +784,10 @@ function solvePuzzle(p, grant) {
   const baseIters = area <= 800 ? 40 : area <= 2600 ? 60 : 80;
   const maxIters = baseIters + 80;
   const bpCost = (n) => n * (w + h) * BP_WEIGHT;
+  let flatBel = null;
   if (left() > bpCost(30)) {
     const { bel, iters } = bpBeliefs(w, h, rowClues, colClues, base.grid, baseIters, maxIters);
+    flatBel = bel;
     spend(bpCost(iters));
     for (const tau of TAUS) {
       if (left() <= 20000) break;
@@ -719,10 +830,63 @@ function solvePuzzle(p, grant) {
     if (left() > 20000) {
       const s = new Solver(w, h, rowClues, colClues);
       s.cloneFrom(base);
-      const gCap = Math.min(350000, left());
+      const gCap = Math.min(250000, left());
       s.lineBudget = gCap;
       s.nodeBudget = 40000;
       const ok = s.guidedSearch(bel);
+      spend(gCap - s.lineBudget);
+      if (ok) return { grid: s.grid, solved: true, used };
+      notePartial(s);
+    }
+  }
+
+  // Stage 3.5 (big puzzles only): the basin hunt. The flat BP run above
+  // averages over the solution clusters of the ~25% of big puzzles whose
+  // core stays near 0.65 bits of entropy per cell; exact search, probing
+  // and local repair all stall there (measured). But BP from a perturbed
+  // init can settle into a single cluster: decimating that basin's beliefs
+  // and running the guided search with them closes some of those puzzles,
+  // usually within a few thousand nodes (the winning searches measured
+  // 3.2k-4.4k nodes / ~250-280k line solves). Most basins die cheaply —
+  // their decimation contradicts under propagation — so the hunt is
+  // affordable inside the grant the failed flat stages leave behind.
+  if (area > 2600 && flatBel && left() > 120000) {
+    const seen = [flatBel];
+    for (const combo of BASIN_COMBOS) {
+      if (left() <= 120000) break;
+      const bpUnits = combo.maxIters * (w + h) * BP_WEIGHT;
+      if (bpUnits > left()) break;
+      const b = bpBasinBeliefs(w, h, rowClues, colClues, base.grid, combo);
+      spend(bpUnits);
+      let dup = false;
+      for (const ex of seen) {
+        let sm = 0;
+        for (let i = 0; i < b.length; i++) sm += Math.abs(b[i] - ex[i]);
+        if (sm / b.length < 0.003) { dup = true; break; }
+      }
+      if (dup) continue;
+      seen.push(b);
+      const s = new Solver(w, h, rowClues, colClues);
+      s.cloneFrom(base);
+      for (let i = 0; i < b.length; i++) {
+        if (s.grid[i] === UNKNOWN && (b[i] >= 0.999 || b[i] <= 0.001)) {
+          s.grid[i] = b[i] >= 0.5 ? FILLED : EMPTY;
+          s.unknowns--;
+        }
+      }
+      const dCap = Math.min(100000, left());
+      s.lineBudget = dCap;
+      s.nodeBudget = 0;
+      const pst = s.propagate(allSeeds);
+      spend(dCap - s.lineBudget);
+      if (pst === 1) return { grid: s.grid, solved: true, used };
+      if (pst === -1) continue; // this basin's decimation is wrong; next
+      notePartial(s);
+      if (left() <= 20000) break;
+      const gCap = Math.min(300000, left());
+      s.lineBudget = gCap;
+      s.nodeBudget = 5000;
+      const ok = s.guidedSearch(b);
       spend(gCap - s.lineBudget);
       if (ok) return { grid: s.grid, solved: true, used };
       notePartial(s);
@@ -735,7 +899,7 @@ function solvePuzzle(p, grant) {
   if (left() > 20000) {
     const s = new Solver(w, h, rowClues, colClues);
     s.cloneFrom(base);
-    const cap = Math.min(left(), area > 2600 ? 200000 : left());
+    const cap = Math.min(left(), area > 2600 ? 60000 : left());
     s.lineBudget = cap;
     s.nodeBudget = (cap / 15 | 0) + 300;
     const pst = s.probeAll();
@@ -777,14 +941,15 @@ function gridText(grid, w, h) {
 // Work pool shared by the whole set, in the units solvePuzzle spends. The
 // happy path (propagation, or BP + one decimation) costs a big puzzle roughly
 // 100k units; the caps below only bind on puzzles that resist every stage.
-// They are sized from measurement, not hope: on drawn sets where one or two
-// big puzzles resist everything, the untrimmed pool (2.6M) let a set burn
-// ~45 s of local wall, which is too close to the 60 s sandbox wall on a
-// possibly slower CPU — and a timeout scores zero, worse than any partial
-// result. At 1.3M units the worst drawn set took ~23 s locally while every
-// solve that succeeded at the old caps still succeeds: the successful paths
-// use at most a fifth of a big puzzle's cap.
-const POOL = 1300000;
+// They are sized from measurement, not hope: v2's 1.3M pool took ~26 s on
+// the worst drawn set locally. v3 raises the pool to 1.9M and the big cap
+// to 750k to fund the basin hunt (stage 3.5): the extra spend lands only
+// on big puzzles that already failed every cheaper stage, and the pool
+// still bounds the whole set's work — the drawn stress sets stay under
+// ~40 s of local wall, inside the 60 s sandbox limit with margin for a
+// slower CPU. A timeout scores zero, worse than any partial result, so
+// the caps, not the clock, are the real budget.
+const POOL = 1900000;
 const MIN_GRANT = 30000;
 
 function tierOf(area) {
@@ -793,7 +958,7 @@ function tierOf(area) {
 function capFor(tier) {
   if (tier === 0) return 150000;
   if (tier === 1) return 300000;
-  return 500000;
+  return 750000;
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
