@@ -1,7 +1,21 @@
-// Nonogram solver: exact line propagation (dynamic programming over each line's
-// clue placements) iterated to a fixpoint, plus depth-first search on top of it.
-// All budgeting is by deterministic work counts (line solves and search nodes),
-// never by the clock, so two executions write identical bytes.
+// Nonogram solver v2: exact line propagation (dynamic programming over each
+// line's clue placements) + belief propagation over the row/column factor
+// graph + decimation, with an exact depth-first search finishing each stage.
+//
+// Why: the drawn puzzles are random grids at density ~0.5, so exact line
+// propagation alone fixes almost no cells and probing rarely contradicts.
+// Belief propagation (each cell sits in exactly two line factors; a line's
+// messages are computed exactly by a forward-backward pass over the line's
+// run-length automaton) converges to near-certain marginals on these puzzles.
+// Fixing the most confident cells (decimation) then leaves a residue of a few
+// hundred cells that exact propagation + search closes quickly. If a
+// decimation ever contradicts, the confidence threshold is relaxed and the
+// attempt repeats; the last resort is the plain propagation+search solver.
+//
+// All budgeting is by deterministic work counts (line solves, search nodes,
+// BP line updates), never by the clock, and BP runs a fixed iteration
+// schedule driven only by the beliefs themselves, so two executions write
+// identical bytes.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -123,7 +137,7 @@ function solveLine(cells, n, clue) {
   return changed;
 }
 
-// A puzzle being solved: grid plus the propagation/search machinery.
+// A puzzle being solved exactly: grid plus propagation/search machinery.
 class Solver {
   constructor(width, height, rowClues, colClues) {
     this.w = width;
@@ -139,6 +153,11 @@ class Solver {
     let filled = 0;
     for (const c of rowClues) for (const b of c) filled += b;
     this.filledFirst = filled * 2 >= width * height;
+  }
+
+  cloneFrom(other) {
+    this.grid.set(other.grid);
+    this.unknowns = other.unknowns;
   }
 
   // Propagate from the given seed lines (indices: rows 0..h-1, cols h..h+w-1).
@@ -364,6 +383,71 @@ class Solver {
     return false;
   }
 
+  // Guided exact search: branch on the unknown cell the BP beliefs are most
+  // confident about, trying the BP-preferred value first, with exact
+  // propagation after every decision. Decimation's fixed cells become early
+  // branch decisions here, so a confidently-wrong BP cell is undone by
+  // backtracking instead of poisoning the whole attempt. Iterative, with an
+  // explicit stack: the branch depth can reach the number of unknown cells.
+  // On success this.grid holds a full solution; on failure the grid is
+  // restored to the state the search started from.
+  guidedSearch(bel) {
+    const rootGrid = this.grid;
+    const rootUnknowns = this.unknowns;
+    const stack = [];
+    let solved = false;
+    outer: for (;;) {
+      if (this.unknowns === 0) { solved = true; break; }
+      let cell = -1;
+      let bestConf = -1;
+      for (let i = 0; i < this.grid.length; i++) {
+        if (this.grid[i] !== UNKNOWN) continue;
+        const conf = bel[i] >= 0.5 ? bel[i] : 1 - bel[i];
+        if (conf > bestConf) { bestConf = conf; cell = i; }
+      }
+      if (cell < 0) { solved = true; break; }
+      if (this.nodeBudget <= 0) { this.outOfBudget = true; break; }
+      this.nodeBudget--;
+      const first = bel[cell] >= 0.5 ? FILLED : EMPTY;
+      stack.push({
+        cell,
+        savedGrid: this.grid,
+        savedUnknowns: this.unknowns,
+        first,
+        second: first === FILLED ? EMPTY : FILLED,
+        stage: 0,
+      });
+      for (;;) {
+        const fr = stack[stack.length - 1];
+        if (fr.stage === 2) {
+          stack.pop();
+          this.grid = fr.savedGrid;
+          this.unknowns = fr.savedUnknowns;
+          if (stack.length === 0) break outer;
+          continue;
+        }
+        const value = fr.stage === 0 ? fr.first : fr.second;
+        fr.stage++;
+        const child = fr.savedGrid.slice();
+        child[fr.cell] = value;
+        this.grid = child;
+        this.unknowns = fr.savedUnknowns - 1;
+        const row = (fr.cell / this.w) | 0;
+        const col = fr.cell % this.w;
+        const st = this.propagate([row, this.h + col]);
+        if (st === 1) { solved = true; break outer; }
+        if (this.outOfBudget) break outer;
+        if (st === 0) continue outer; // descend with this grid
+        // st === -1: try this frame's next value.
+      }
+    }
+    if (!solved) {
+      this.grid = rootGrid;
+      this.unknowns = rootUnknowns;
+    }
+    return solved;
+  }
+
   solve(lineCap, nodeCap) {
     this.lineBudget = lineCap;
     this.nodeBudget = nodeCap;
@@ -375,6 +459,293 @@ class Solver {
     if (this.outOfBudget) return false;
     return this.search(0);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Belief propagation over the row/column factor graph.
+//
+// Each cell belongs to exactly two line factors (its row and its column), so
+// a cell's message to one factor is just the other factor's message to it.
+// A line factor's outgoing messages are computed exactly: a forward-backward
+// pass over the line's run-length automaton weighted by the incoming
+// messages. Fixed cells (from exact propagation) pin their messages.
+// ---------------------------------------------------------------------------
+
+// Run-length automaton for one line clue. States: (j,t) = inside block j with
+// a current run of t (0..len_j), plus the final state (k,0).
+function buildAutomaton(clue) {
+  const k = clue.length;
+  const off = new Int32Array(k + 1);
+  for (let j = 0; j < k; j++) off[j + 1] = off[j] + clue[j] + 1;
+  const S = off[k] + 1;
+  const transF = new Int16Array(S).fill(-1);
+  const transE = new Int16Array(S).fill(-1);
+  const accept = new Uint8Array(S);
+  for (let j = 0; j < k; j++) {
+    const b = clue[j];
+    const base = off[j];
+    transE[base] = base;                    // (j,0) --empty--> (j,0)
+    transF[base] = base + 1;                // (j,0) --filled--> (j,1)
+    for (let t = 1; t < b; t++) transF[base + t] = base + t + 1;
+    transE[base + b] = j + 1 < k ? off[j + 1] : off[k]; // block done --empty-->
+  }
+  transE[off[k]] = off[k];
+  accept[off[k]] = 1;
+  if (k > 0) accept[off[k - 1] + clue[k - 1]] = 1;
+  return { S, transF, transE, accept, start: 0 };
+}
+
+const bpAlpha = new Float64Array((MAXN + 1) * 96);
+const bpBeta = new Float64Array((MAXN + 1) * 96);
+
+// One line factor's outgoing messages: inW[i] is the incoming P(filled) for
+// cell i (from the crossing factor); out[i] gets this factor's P(filled)
+// message for cell i, computed with cell i's own incoming message excluded.
+function lineMessagesBP(A, n, inW, out) {
+  const S = A.S;
+  bpAlpha.fill(0, 0, (n + 1) * S);
+  bpAlpha[A.start] = 1;
+  for (let i = 0; i < n; i++) {
+    const base = i * S, nb = (i + 1) * S, a = inW[i], b = 1 - a;
+    for (let s = 0; s < S; s++) {
+      const cur = bpAlpha[base + s];
+      if (cur === 0) continue;
+      let t = A.transE[s]; if (t >= 0) bpAlpha[nb + t] += cur * b;
+      t = A.transF[s]; if (t >= 0) bpAlpha[nb + t] += cur * a;
+    }
+    let norm = 0;
+    for (let s = 0; s < S; s++) norm += bpAlpha[nb + s];
+    if (norm > 0) for (let s = 0; s < S; s++) bpAlpha[nb + s] /= norm;
+  }
+  bpBeta.fill(0, 0, (n + 1) * S);
+  for (let s = 0; s < S; s++) bpBeta[n * S + s] = A.accept[s];
+  for (let i = n - 1; i >= 0; i--) {
+    const base = i * S, nb = (i + 1) * S, a = inW[i], b = 1 - a;
+    let norm = 0;
+    for (let s = 0; s < S; s++) {
+      let v = 0;
+      let t = A.transE[s]; if (t >= 0) v += b * bpBeta[nb + t];
+      t = A.transF[s]; if (t >= 0) v += a * bpBeta[nb + t];
+      bpBeta[base + s] = v;
+      norm += v;
+    }
+    if (norm > 0) for (let s = 0; s < S; s++) bpBeta[base + s] /= norm;
+  }
+  for (let i = 0; i < n; i++) {
+    const base = i * S, nb = (i + 1) * S;
+    let mF = 0, mE = 0;
+    for (let s = 0; s < S; s++) {
+      const cur = bpAlpha[base + s];
+      if (cur === 0) continue;
+      let t = A.transF[s]; if (t >= 0) mF += cur * bpBeta[nb + t];
+      t = A.transE[s]; if (t >= 0) mE += cur * bpBeta[nb + t];
+    }
+    const sum = mF + mE;
+    out[i] = sum > 0 ? mF / sum : 0.5;
+  }
+}
+
+// Run BP with fixedGrid (UNKNOWN/FILLED/EMPTY) pinning the known cells.
+// Iterations run in chunks; the run stops early once at least `stopFrac` of
+// the unknown cells are at confidence >= 0.999, and extends itself (up to
+// maxIters) while confidence stays low. Pure function of the puzzle and the
+// fixed cells: same inputs, same beliefs. Returns { bel, iters } with bel[i]
+// the P(filled) belief for every cell.
+function bpBeliefs(w, h, rowClues, colClues, fixedGrid, baseIters, maxIters) {
+  const rowA = rowClues.map(buildAutomaton);
+  const colA = colClues.map(buildAutomaton);
+  const fromRow = new Float64Array(w * h).fill(0.5);
+  const fromCol = new Float64Array(w * h).fill(0.5);
+  for (let i = 0; i < w * h; i++) {
+    if (fixedGrid[i] === FILLED) { fromRow[i] = 1; fromCol[i] = 1; }
+    else if (fixedGrid[i] === EMPTY) { fromRow[i] = 0; fromCol[i] = 0; }
+  }
+  const inW = new Float64Array(MAXN);
+  const outM = new Float64Array(MAXN);
+  const DAMP = 0.5;
+  let unknowns = 0;
+  for (let i = 0; i < w * h; i++) if (fixedGrid[i] === UNKNOWN) unknowns++;
+  const belief = new Float64Array(w * h);
+  const confidentFrac = () => {
+    if (unknowns === 0) return 1;
+    let conf = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (fixedGrid[i] !== UNKNOWN) continue;
+      const bf = fromRow[i] * fromCol[i];
+      const be = (1 - fromRow[i]) * (1 - fromCol[i]);
+      const bel = bf + be > 0 ? bf / (bf + be) : 0.5;
+      belief[i] = bel;
+      if (bel >= 0.999 || bel <= 0.001) conf++;
+    }
+    return conf / unknowns;
+  };
+  let iters = 0;
+  let frac = 0;
+  while (iters < maxIters) {
+    const chunk = iters < baseIters
+      ? Math.min(10, baseIters - iters)
+      : Math.min(20, maxIters - iters);
+    for (let it = 0; it < chunk; it++) {
+      for (let r = 0; r < h; r++) {
+        for (let c = 0; c < w; c++) inW[c] = fromCol[r * w + c];
+        lineMessagesBP(rowA[r], w, inW, outM);
+        for (let c = 0; c < w; c++) {
+          const i = r * w + c;
+          if (fixedGrid[i] === UNKNOWN) fromRow[i] = DAMP * fromRow[i] + (1 - DAMP) * outM[c];
+        }
+      }
+      for (let c = 0; c < w; c++) {
+        for (let r = 0; r < h; r++) inW[r] = fromRow[r * w + c];
+        lineMessagesBP(colA[c], h, inW, outM);
+        for (let r = 0; r < h; r++) {
+          const i = r * w + c;
+          if (fixedGrid[i] === UNKNOWN) fromCol[i] = DAMP * fromCol[i] + (1 - DAMP) * outM[r];
+        }
+      }
+      iters++;
+    }
+    frac = confidentFrac();
+    if (frac >= 0.985) break;
+    if (iters >= baseIters && frac >= 0.9) break;
+  }
+  // Final beliefs for every cell.
+  for (let i = 0; i < w * h; i++) {
+    if (fixedGrid[i] === FILLED) { belief[i] = 1; continue; }
+    if (fixedGrid[i] === EMPTY) { belief[i] = 0; continue; }
+    const bf = fromRow[i] * fromCol[i];
+    const be = (1 - fromRow[i]) * (1 - fromCol[i]);
+    belief[i] = bf + be > 0 ? bf / (bf + be) : 0.5;
+  }
+  return { bel: belief, iters };
+}
+
+// ---------------------------------------------------------------------------
+// Per-puzzle pipeline. `grant` is the work-unit allowance for this puzzle;
+// returns { grid, solved, used } where grid is an Int8Array of FILLED/EMPTY
+// (unknowns left by a failed solve stay UNKNOWN and are printed as '.').
+// Work units: 1 per exact line solve, BP_WEIGHT per BP line update.
+// ---------------------------------------------------------------------------
+const BP_WEIGHT = 4;
+const TAUS = [0.9999, 0.999];
+
+function solvePuzzle(p, grant) {
+  const { w, h, rowClues, colClues } = p;
+  let used = 0;
+  const spend = (n) => { used += n; };
+  const left = () => grant - used;
+
+  const base = new Solver(w, h, rowClues, colClues);
+  let bestGrid = null;
+  let bestUnknowns = Infinity;
+  const notePartial = (solver) => {
+    if (solver.unknowns < bestUnknowns) {
+      bestUnknowns = solver.unknowns;
+      bestGrid = solver.grid.slice();
+    }
+  };
+  const allSeeds = [];
+  for (let i = 0; i < h + w; i++) allSeeds.push(i);
+
+  // Stage 1: exact propagation.
+  const propCap = Math.min(60000, left());
+  base.lineBudget = propCap;
+  base.nodeBudget = 0;
+  let st = base.propagate(allSeeds);
+  spend(propCap - base.lineBudget);
+  if (st === 1) return { grid: base.grid, solved: true, used };
+  notePartial(base);
+  if (base.outOfBudget) return { grid: bestGrid ?? base.grid, solved: false, used };
+
+  // Stage 2 (small residue only): plain exact search, v1's home turf.
+  if (base.unknowns <= 1000 && left() > 20000) {
+    const s = new Solver(w, h, rowClues, colClues);
+    s.cloneFrom(base);
+    const cap = Math.min(200000, left());
+    s.lineBudget = cap;
+    s.nodeBudget = 40000;
+    const ok = s.search(0);
+    spend(cap - s.lineBudget);
+    if (ok) return { grid: s.grid, solved: true, used };
+    notePartial(s);
+    if (s.outOfBudget && left() <= 0) return { grid: bestGrid, solved: false, used };
+  }
+
+  // Stage 3: belief propagation + decimation ladder.
+  const area = w * h;
+  const baseIters = area <= 800 ? 40 : area <= 2600 ? 60 : 80;
+  const maxIters = baseIters + 80;
+  const bpCost = (n) => n * (w + h) * BP_WEIGHT;
+  if (left() > bpCost(30)) {
+    const { bel, iters } = bpBeliefs(w, h, rowClues, colClues, base.grid, baseIters, maxIters);
+    spend(bpCost(iters));
+    for (const tau of TAUS) {
+      if (left() <= 20000) break;
+      const s = new Solver(w, h, rowClues, colClues);
+      s.cloneFrom(base);
+      let fixedCount = 0;
+      for (let i = 0; i < bel.length; i++) {
+        if (s.grid[i] === UNKNOWN && (bel[i] >= tau || bel[i] <= 1 - tau)) {
+          s.grid[i] = bel[i] >= 0.5 ? FILLED : EMPTY;
+          s.unknowns--;
+          fixedCount++;
+        }
+      }
+      if (fixedCount === 0) continue;
+      const decPropCap = Math.min(150000, left());
+      s.lineBudget = decPropCap;
+      s.nodeBudget = 0;
+      const pst = s.propagate(allSeeds);
+      spend(decPropCap - s.lineBudget);
+      if (pst === 1) return { grid: s.grid, solved: true, used };
+      if (pst === -1) continue; // a decimated cell was wrong: relax tau
+      notePartial(s);
+      if (s.outOfBudget) break;
+      // Finish the residue exactly.
+      const dfsCap = Math.min(400000, left());
+      s.lineBudget = dfsCap;
+      s.nodeBudget = 80000;
+      const ok = s.search(0);
+      spend(dfsCap - s.lineBudget);
+      if (ok) return { grid: s.grid, solved: true, used };
+      notePartial(s);
+      if (s.outOfBudget) break;
+      // Search exhausted without solving: the decimation holds a wrong cell.
+      // Lower thresholds only fix supersets of these cells, so they cannot
+      // help; the guided search below is the repair path.
+    }
+    // Guided search over the beliefs, from the propagated base state. This
+    // is the robust finisher: it redoes the decimation as backtrackable
+    // branch decisions, so wrong BP cells cost a subtree, not the puzzle.
+    if (left() > 20000) {
+      const s = new Solver(w, h, rowClues, colClues);
+      s.cloneFrom(base);
+      const gCap = Math.min(350000, left());
+      s.lineBudget = gCap;
+      s.nodeBudget = 40000;
+      const ok = s.guidedSearch(bel);
+      spend(gCap - s.lineBudget);
+      if (ok) return { grid: s.grid, solved: true, used };
+      notePartial(s);
+    }
+  }
+
+  // Stage 4: fall back to the plain exact solver with whatever is left.
+  // On big puzzles this stage never solved anything in testing (it is mid-
+  // tier insurance), so its spend is capped hard there.
+  if (left() > 20000) {
+    const s = new Solver(w, h, rowClues, colClues);
+    s.cloneFrom(base);
+    const cap = Math.min(left(), area > 2600 ? 200000 : left());
+    s.lineBudget = cap;
+    s.nodeBudget = (cap / 15 | 0) + 300;
+    const pst = s.probeAll();
+    let ok = pst === 1;
+    if (!ok && pst === 0 && !s.outOfBudget) ok = s.search(0);
+    spend(cap - s.lineBudget);
+    if (ok) return { grid: s.grid, solved: true, used };
+    notePartial(s);
+  }
+  return { grid: bestGrid ?? base.grid, solved: false, used };
 }
 
 function parsePuzzle(text) {
@@ -392,8 +763,7 @@ function parsePuzzle(text) {
   return { w, h, rowClues, colClues };
 }
 
-function gridText(solver) {
-  const { w, h, grid } = solver;
+function gridText(grid, w, h) {
   const rows = [];
   for (let r = 0; r < h; r++) {
     let s = '';
@@ -404,20 +774,26 @@ function gridText(solver) {
   return rows.join('\n') + '\n';
 }
 
-// Work budgets, in line solves and branch nodes, drawn from one set-wide pool
-// so the worst case stays well inside the sandbox wall on one CPU. The pool
-// counts line solves; at the measured cost of the line solver the whole pool
-// is roughly 25-30 seconds of single-CPU work.
-const POOL_LINES = 1150000;
-const MIN_GRANT = 20000;
+// Work pool shared by the whole set, in the units solvePuzzle spends. The
+// happy path (propagation, or BP + one decimation) costs a big puzzle roughly
+// 100k units; the caps below only bind on puzzles that resist every stage.
+// They are sized from measurement, not hope: on drawn sets where one or two
+// big puzzles resist everything, the untrimmed pool (2.6M) let a set burn
+// ~45 s of local wall, which is too close to the 60 s sandbox wall on a
+// possibly slower CPU — and a timeout scores zero, worse than any partial
+// result. At 1.3M units the worst drawn set took ~23 s locally while every
+// solve that succeeded at the old caps still succeeds: the successful paths
+// use at most a fifth of a big puzzle's cap.
+const POOL = 1300000;
+const MIN_GRANT = 30000;
 
 function tierOf(area) {
   return area <= 800 ? 0 : area <= 2600 ? 1 : 2;
 }
-function capFor(tier, densityRank) {
-  if (tier === 0) return 80000;
-  if (tier === 1) return 260000;
-  return [320000, 200000, 150000, 130000][Math.min(densityRank, 3)];
+function capFor(tier) {
+  if (tier === 0) return 150000;
+  if (tier === 1) return 300000;
+  return 500000;
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -437,8 +813,7 @@ function main() {
     }
   }
   // Cheap puzzles first: bank them before spending work on the large ones.
-  // Inside the large tier, higher clue density goes first: denser puzzles are
-  // the ones probing can ignite.
+  // Inside the large tier, higher clue density goes first.
   const order = puzzles
     .map((p, i) => i)
     .filter((i) => !puzzles[i].broken)
@@ -449,34 +824,32 @@ function main() {
       if (ta === 2 && pa.density !== pb.density) return pb.density - pa.density;
       return pa.w * pa.h - pb.w * pb.h || a - b;
     });
-  const bigRank = new Map();
-  let rank = 0;
-  for (const i of order) {
-    if (tierOf(puzzles[i].w * puzzles[i].h) === 2) bigRank.set(i, rank++);
-  }
   const answers = new Array(puzzles.length);
-  let pool = POOL_LINES;
+  let pool = POOL;
   for (let oi = 0; oi < order.length; oi++) {
     const i = order[oi];
     const p = puzzles[i];
-    const solver = new Solver(p.w, p.h, p.rowClues, p.colClues);
+    const tier = tierOf(p.w * p.h);
+    const reserve = MIN_GRANT * (order.length - oi - 1);
+    const grant = Math.max(MIN_GRANT, Math.min(capFor(tier), pool - reserve));
+    let result;
     try {
-      const tier = tierOf(p.w * p.h);
-      const reserve = MIN_GRANT * (order.length - oi - 1);
-      const grant = Math.max(MIN_GRANT, Math.min(capFor(tier, bigRank.get(i) ?? 0), pool - reserve));
-      solver.solve(grant, (grant / 15 | 0) + 300);
-      pool -= grant - solver.lineBudget;
+      result = solvePuzzle(p, grant);
     } catch {
-      // Any failure still answers in format from the partial grid.
+      result = null; // any failure still answers in format below
     }
-    answers[i] = gridText(solver);
+    if (result) {
+      pool -= result.used;
+      answers[i] = gridText(result.grid, p.w, p.h);
+    }
   }
   for (let i = 0; i < puzzles.length; i++) {
     const p = puzzles[i];
     mkdirSync(join(O, p.id), { recursive: true });
     let text = answers[i];
     if (text === undefined) {
-      // Unparseable input: still try to answer in format from the header.
+      // Unparseable input or a crashed solve: still try to answer in format
+      // from the header.
       try {
         const head = readFileSync(join(I, p.id, 'puzzle.txt'), 'utf8').split('\n')[0];
         const [w, h] = head.split(' ').map(Number);
